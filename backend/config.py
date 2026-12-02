@@ -71,6 +71,9 @@ class Settings:
     web_snippets: bool = True
     fake_llm: bool = False
     wikipedia_user_agent: str = "GoodScroll/1.0 (learning feed app)"
+    # Proxies in front of the API that append to X-Forwarded-For (1 on Render,
+    # Fly or behind one load balancer; 0 when clients connect directly).
+    forwarded_hops: int = 0
     # Lets tests point RSS fetching at local servers. Never enable in production.
     allow_private_feed_hosts: bool = False
 
@@ -95,5 +98,6 @@ def get_settings() -> Settings:
         fake_llm=_bool("GOODSCROLL_FAKE_LLM", False),
         wikipedia_user_agent=os.getenv("WIKIPEDIA_USER_AGENT")
         or "GoodScroll/1.0 (learning feed app)",
+        forwarded_hops=int(os.getenv("FORWARDED_HOPS") or 0),
         allow_private_feed_hosts=_bool("ALLOW_PRIVATE_FEED_HOSTS", False),
     )

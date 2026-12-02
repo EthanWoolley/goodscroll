@@ -9,6 +9,8 @@ from collections import defaultdict, deque
 
 from fastapi import HTTPException, Request
 
+from backend.config import get_settings
+
 
 class RateLimiter:
     def __init__(self, limit: int, window_seconds: float):
@@ -38,9 +40,19 @@ class RateLimiter:
 
 
 def client_ip(request: Request) -> str:
+    """The caller's address, for rate limits.
+
+    Behind a proxy every request comes from the proxy, so the real address is
+    in X-Forwarded-For. Clients can put anything at the start of that header,
+    so count FORWARDED_HOPS entries in from the right (each proxy appends the
+    address it saw). With no proxy (FORWARDED_HOPS=0) the header is ignored.
+    """
+    hops = get_settings().forwarded_hops
     forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
+    if hops > 0 and forwarded:
+        parts = [p.strip() for p in forwarded.split(",") if p.strip()]
+        if parts:
+            return parts[-hops] if len(parts) >= hops else parts[0]
     return request.client.host if request.client else "unknown"
 
 

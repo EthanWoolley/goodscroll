@@ -416,3 +416,23 @@ async def test_server_key_fallback_is_off_by_default(client, user, monkeypatch):
     )
     assert resp.status_code == 400
     assert API_KEY  # the per-user key is what tests normally send
+
+
+async def test_interrupted_generation_can_be_retried(client, user):
+    from sqlalchemy import update
+
+    from backend.db.models import Project
+    from backend.db.session import async_session
+    from backend.services import pipeline
+
+    project = await create_project(client, user)
+    async with async_session() as db:
+        await db.execute(update(Project).values(status="generating"))
+        await db.commit()
+
+    assert await pipeline.recover_interrupted() == 1
+    fresh = (await client.get(f"/projects/{project['id']}", headers=user)).json()
+    assert fresh["status"] == "error"
+    assert "interrupted" in fresh["last_error"]
+    retry = await client.post(f"/projects/{project['id']}/retry", headers=user)
+    assert retry.status_code == 200

@@ -81,6 +81,29 @@ async def claim(db: AsyncSession, project_id: uuid.UUID, from_statuses: tuple[st
     return result.first() is not None
 
 
+INTERRUPTED_ERROR = "Generation was interrupted. Tap retry."
+
+
+async def recover_interrupted() -> int:
+    """At startup, fail any project left "generating" by a previous process.
+
+    Jobs run inside the API process, so after a restart nothing is working on
+    them. Moving them to "error" lets the user retry instead of waiting forever.
+    """
+    async with async_session() as db:
+        result = await db.execute(
+            update(Project)
+            .where(Project.status == "generating")
+            .values(status="error", last_error=INTERRUPTED_ERROR)
+            .returning(Project.id)
+        )
+        await db.commit()
+        count = len(result.all())
+    if count:
+        log.warning("Marked %d interrupted project(s) as failed", count)
+    return count
+
+
 def _new_card(project_id: uuid.UUID, q: dict, round_number: int, created_at: datetime) -> Card:
     return Card(
         id=uuid.uuid4(),

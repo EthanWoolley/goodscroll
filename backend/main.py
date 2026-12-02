@@ -24,7 +24,7 @@ from backend.routes.rss import router as rss_router
 from backend.routes.saved import router as saved_router
 from backend.routes.users import router as users_router
 from backend.routes.wikipedia import router as wikipedia_router
-from backend.services import http
+from backend.services import http, pipeline
 from backend.services.llm import LLMError
 
 settings = get_settings()
@@ -56,6 +56,10 @@ if settings.sentry_dsn:
 async def lifespan(app: FastAPI):
     # Schema changes come from Alembic (`alembic upgrade head`), which the
     # Docker entrypoint runs before starting the server.
+    try:
+        await pipeline.recover_interrupted()
+    except Exception:  # a missing table on a fresh database shouldn't stop startup
+        log.exception("Couldn't check for interrupted jobs")
     yield
     await http.close_client()
     await engine.dispose()
