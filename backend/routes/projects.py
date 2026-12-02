@@ -1,32 +1,57 @@
-import json
-import uuid
-from datetime import datetime, timedelta, timezone
+"""Projects, their cards and the question loop.
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import select, update
+Slow AI work runs in background jobs (backend/services/pipeline.py). Routes
+that start one return straight away with the project in status "generating";
+the app hears about the result over /events or by polling the project.
+"""
+
+import uuid
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.db.models import Answer, Card, FlashcardResponse, Project, ProjectContextOverride
+from backend.db.models import (
+    Answer,
+    Card,
+    FlashcardResponse,
+    Project,
+    ProjectContextOverride,
+    ProjectDocument,
+    User,
+)
 from backend.db.session import get_db
-from backend.models import (
+from backend.ratelimit import ai_limiter
+from backend.schemas import (
+    AnswersResult,
     AnswersSubmit,
     CardOut,
     ContextOut,
     ContextUpdate,
+    DocumentOut,
+    DocumentState,
     FlashcardResponseIn,
-    NextRoundResponse,
+    NoteIn,
     ProjectCreate,
-    ProjectCreateResponse,
     ProjectOut,
+    ProjectUpdate,
 )
-from backend.services.card_generator import generate_cards
-from backend.services.evaluator import build_qa_history, evaluate_and_generate
-from backend.services.flashcard_generator import generate_flashcards
+from backend.security import anthropic_key, current_user, require_ai_consent
+from backend.services import llm, pipeline
+from backend.services.queries import (
+    QUESTION_TYPES,
+    REVIEW_AFTER,
+    due_cards,
+    owned_card,
+    owned_project,
+    parse_uuid,
+)
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 
 
-def _orm_to_card(row: Card) -> CardOut:
+def card_out(row: Card) -> CardOut:
     return CardOut(
         id=str(row.id),
         project_id=str(row.project_id),
@@ -35,393 +60,474 @@ def _orm_to_card(row: Card) -> CardOut:
         options=list(row.options) if row.options else None,
         answer=row.answer,
         topic=row.topic,
+        source_url=row.source_url,
         status=row.status,
         round=row.round,
         created_at=row.created_at.isoformat(),
     )
 
 
-def _orm_to_project(row: Project) -> ProjectOut:
+async def project_out(db: AsyncSession, project: Project) -> ProjectOut:
+    pending = len(await due_cards(db, [project.id]))
+    answered = await db.scalar(
+        select(func.count()).select_from(Answer).where(Answer.project_id == project.id)
+    )
+    has_document = await db.scalar(
+        select(ProjectDocument.id).where(ProjectDocument.project_id == project.id).limit(1)
+    )
     return ProjectOut(
-        id=str(row.id),
-        title=row.title,
-        description=row.description,
-        project_type=row.project_type,
-        end_goal=row.end_goal,
-        deadline=row.deadline,
-        created_at=row.created_at.isoformat(),
+        id=str(project.id),
+        title=project.title,
+        description=project.description,
+        project_type=project.project_type,
+        end_goal=project.end_goal,
+        deadline=project.deadline,
+        known_tasks=project.known_tasks,
+        status=project.status,
+        last_error=project.last_error,
+        pending_cards=pending,
+        answered_cards=answered or 0,
+        has_document=has_document is not None,
+        created_at=project.created_at.isoformat(),
     )
 
 
-async def _get_project_context(db: AsyncSession, project_id: uuid.UUID) -> str:
-    result = await db.execute(
-        select(ProjectContextOverride.context).where(
-            ProjectContextOverride.project_id == project_id
+def _ai_key(request: Request, user: User) -> str:
+    """The user's Anthropic key for a request that will call the AI."""
+    require_ai_consent(user)
+    key = llm.resolve_key(anthropic_key(request))
+    ai_limiter.hit(f"user:{user.id}")
+    return key
+
+
+def _conflict(message: str) -> HTTPException:
+    return HTTPException(status_code=409, detail={"code": "conflict", "message": message})
+
+
+async def _maybe_advance(
+    db: AsyncSession, project: Project, background: BackgroundTasks, key: str | None
+) -> None:
+    """Start the next round once every question in the current one is dealt with.
+
+    Skipped cards don't hold the round up, but a round where everything was
+    skipped doesn't trigger new questions either: there's nothing new to go on.
+    """
+    if key is None or project.status != "active":
+        return
+    remaining = await db.scalar(
+        select(func.count())
+        .select_from(Card)
+        .where(
+            Card.project_id == project.id,
+            Card.status == "unanswered",
+            Card.type.in_(QUESTION_TYPES),
         )
     )
-    override = result.scalar_one_or_none()
-    if override:
-        return override
-
-    result = await db.execute(
-        select(Card.question, Answer.answer)
-        .join(Card, Answer.card_id == Card.id)
-        .where(Answer.project_id == project_id)
-        .order_by(Answer.created_at)
+    if remaining:
+        return
+    last_round = await db.scalar(
+        select(func.max(Card.round)).where(
+            Card.project_id == project.id, Card.type.in_(QUESTION_TYPES)
+        )
     )
-    qa_rows = result.all()
-    qa_list = [{"question": r.question, "answer": r.answer} for r in qa_rows]
-    return build_qa_history(qa_list)
+    answered_this_round = await db.scalar(
+        select(func.count())
+        .select_from(Card)
+        .where(
+            Card.project_id == project.id,
+            Card.round == last_round,
+            Card.status == "answered",
+            Card.type.in_(QUESTION_TYPES),
+        )
+    )
+    if not answered_this_round:
+        return
+    if await pipeline.claim(db, project.id, ("active",)):
+        project.status = "generating"
+        background.add_task(pipeline.run_generation, project.id, key)
+
+
+# ---------------------------------------------------------------------------
+# Projects
+# ---------------------------------------------------------------------------
 
 
 @router.get("", response_model=list[ProjectOut])
-async def list_projects(db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(Project).order_by(Project.created_at.desc()))
-    rows = result.scalars().all()
-    return [_orm_to_project(r) for r in rows]
-
-
-@router.get("/{project_id}/context", response_model=ContextOut)
-async def get_project_context(project_id: str, db: AsyncSession = Depends(get_db)):
-    pid = uuid.UUID(project_id)
-    result = await db.execute(
-        select(Project.id, Project.title).where(Project.id == pid)
-    )
-    project = result.first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
-    context = await _get_project_context(db, pid)
-    return ContextOut(context=context, project_title=project.title)
-
-
-@router.put("/{project_id}/context", response_model=ContextOut)
-async def put_project_context(
-    project_id: str, body: ContextUpdate, db: AsyncSession = Depends(get_db)
-):
-    pid = uuid.UUID(project_id)
-    result = await db.execute(select(Project.id).where(Project.id == pid))
-    if not result.first():
-        raise HTTPException(status_code=404, detail="Project not found")
-
-    now = datetime.now(timezone.utc)
-    existing = await db.execute(
-        select(ProjectContextOverride).where(ProjectContextOverride.project_id == pid)
-    )
-    if existing.scalar_one_or_none():
-        await db.execute(
-            update(ProjectContextOverride)
-            .where(ProjectContextOverride.project_id == pid)
-            .values(context=body.context, updated_at=now)
+async def list_projects(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    rows = (
+        await db.scalars(
+            select(Project).where(Project.user_id == user.id).order_by(Project.created_at.desc())
         )
-    else:
-        db.add(ProjectContextOverride(project_id=pid, context=body.context, updated_at=now))
-    await db.commit()
-    return ContextOut(context=body.context)
+    ).all()
+    return [await project_out(db, r) for r in rows]
 
 
-@router.delete("/{project_id}/context/override")
-async def delete_project_context_override(
-    project_id: str, db: AsyncSession = Depends(get_db)
-):
-    pid = uuid.UUID(project_id)
-    result = await db.execute(
-        select(ProjectContextOverride).where(ProjectContextOverride.project_id == pid)
-    )
-    obj = result.scalar_one_or_none()
-    if obj:
-        await db.delete(obj)
-        await db.commit()
-    return {"ok": True}
-
-
-def _parse_card_options(raw_options: str | None) -> list[str] | None:
-    """Card generator/evaluator return options as a JSON string; convert to list for DB ARRAY."""
-    if not raw_options:
-        return None
-    return json.loads(raw_options)
-
-
-@router.post("", response_model=ProjectCreateResponse)
+@router.post("", response_model=ProjectOut, status_code=201)
 async def create_project(
-    request: Request, body: ProjectCreate, db: AsyncSession = Depends(get_db)
+    body: ProjectCreate,
+    request: Request,
+    background: BackgroundTasks,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
 ):
-    project_id = uuid.uuid4()
-    now = datetime.now(timezone.utc)
-    api_key = (request.headers.get("X-Anthropic-Key") or "").strip()
-
+    key = _ai_key(request, user)
     project = Project(
-        id=project_id,
+        id=uuid.uuid4(),
+        user_id=user.id,
         title=body.title,
         description=body.description,
         project_type=body.project_type,
         end_goal=body.end_goal,
         deadline=body.deadline,
-        created_at=now,
+        known_tasks=body.known_tasks,
+        status="generating",
+        created_at=datetime.now(timezone.utc),
     )
     db.add(project)
     await db.commit()
+    background.add_task(pipeline.run_generation, project.id, key)
+    return await project_out(db, project)
 
-    cards_raw = generate_cards(
-        project_description=body.description,
-        project_type=body.project_type,
-        end_goal=body.end_goal,
-        project_id=str(project_id),
-        round_number=1,
-        api_key=api_key or None,
-    )
 
-    for c in cards_raw:
-        card = Card(
-            id=uuid.UUID(c["id"]),
-            project_id=project_id,
-            type=c["type"],
-            question=c["question"],
-            options=_parse_card_options(c["options"]),
-            status=c["status"],
-            round=c["round"],
-            created_at=datetime.fromisoformat(c["created_at"]),
-        )
-        db.add(card)
+@router.get("/{project_id}", response_model=ProjectOut)
+async def get_project(
+    project_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)
+):
+    return await project_out(db, await owned_project(db, user, project_id))
+
+
+@router.patch("/{project_id}", response_model=ProjectOut)
+async def update_project(
+    project_id: str,
+    body: ProjectUpdate,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    project = await owned_project(db, user, project_id)
+    for field in ("title", "description"):
+        value = getattr(body, field)
+        if value is not None:
+            if not value.strip():
+                raise HTTPException(
+                    status_code=422,
+                    detail={"code": "invalid", "message": f"{field.title()} can't be blank."},
+                )
+            setattr(project, field, value.strip())
+    for field in ("end_goal", "deadline", "known_tasks"):
+        if field in body.model_fields_set:
+            value = getattr(body, field)
+            setattr(project, field, value.strip() or None if value else None)
     await db.commit()
+    return await project_out(db, project)
 
+
+@router.delete("/{project_id}")
+async def delete_project(
+    project_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)
+):
+    project = await owned_project(db, user, project_id)
+    await db.execute(delete(Project).where(Project.id == project.id))
+    await db.commit()
+    return {"ok": True}
+
+
+@router.post("/{project_id}/retry", response_model=ProjectOut)
+async def retry_project(
+    project_id: str,
+    request: Request,
+    background: BackgroundTasks,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Run card generation again after it failed."""
+    project = await owned_project(db, user, project_id)
+    key = _ai_key(request, user)
+    if not await pipeline.claim(db, project.id, ("error",)):
+        raise _conflict("This project isn't in an error state.")
     await db.refresh(project)
-    result = await db.execute(
-        select(Card).where(Card.project_id == project_id).order_by(Card.created_at)
-    )
-    card_rows = result.scalars().all()
+    background.add_task(pipeline.run_generation, project.id, key)
+    return await project_out(db, project)
 
-    return ProjectCreateResponse(
-        project=_orm_to_project(project),
-        cards=[_orm_to_card(r) for r in card_rows],
-    )
+
+@router.post("/{project_id}/more-questions", response_model=ProjectOut)
+async def more_questions(
+    project_id: str,
+    request: Request,
+    background: BackgroundTasks,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Ask the agent for another round, even if it thinks it has enough."""
+    project = await owned_project(db, user, project_id)
+    key = _ai_key(request, user)
+    if not await pipeline.claim(db, project.id, ("active", "complete", "error")):
+        raise _conflict("Questions are already being generated.")
+    await db.refresh(project)
+    background.add_task(pipeline.run_generation, project.id, key, want_more=True)
+    return await project_out(db, project)
+
+
+@router.post("/{project_id}/completion/dismiss")
+async def dismiss_completion(
+    project_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)
+):
+    project = await owned_project(db, user, project_id)
+    project.completion_dismissed_at = datetime.now(timezone.utc)
+    await db.commit()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Cards and answers
+# ---------------------------------------------------------------------------
 
 
 @router.get("/{project_id}/cards", response_model=list[CardOut])
-async def get_cards(project_id: str, db: AsyncSession = Depends(get_db)):
-    pid = uuid.UUID(project_id)
-    result = await db.execute(select(Project.id).where(Project.id == pid))
-    if not result.first():
-        raise HTTPException(status_code=404, detail="Project not found")
-
-    result = await db.execute(
-        select(Card)
-        .where(Card.project_id == pid, Card.status != "answered")
-        .order_by(
-            (Card.status == "skipped").desc(),
-            Card.created_at,
-        )
-    )
-    rows = result.scalars().all()
-    return [_orm_to_card(r) for r in rows]
+async def get_cards(
+    project_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)
+):
+    project = await owned_project(db, user, project_id)
+    return [card_out(c) for c in await due_cards(db, [project.id])]
 
 
-@router.post("/{project_id}/answers", response_model=NextRoundResponse)
+@router.post("/{project_id}/answers", response_model=AnswersResult)
 async def submit_answers(
-    request: Request,
     project_id: str,
     body: AnswersSubmit,
+    request: Request,
+    background: BackgroundTasks,
+    user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    api_key = (request.headers.get("X-Anthropic-Key") or "").strip()
-    pid = uuid.UUID(project_id)
-    result = await db.execute(select(Project).where(Project.id == pid))
-    project_row = result.scalar_one_or_none()
-    if not project_row:
-        raise HTTPException(status_code=404, detail="Project not found")
-
+    project = await owned_project(db, user, project_id)
+    key = _ai_key(request, user)
     now = datetime.now(timezone.utc)
-    for a in body.answers:
-        db.add(
-            Answer(
-                id=uuid.uuid4(),
-                card_id=uuid.UUID(a.card_id),
-                project_id=pid,
-                answer=a.answer,
-                created_at=now,
-            )
-        )
-        await db.execute(
-            update(Card).where(Card.id == uuid.UUID(a.card_id)).values(status="answered")
-        )
-    await db.commit()
-
-    result = await db.execute(
-        select(Card.question, Answer.answer)
-        .join(Card, Answer.card_id == Card.id)
-        .where(Answer.project_id == pid)
-        .order_by(Answer.created_at)
-    )
-    qa_rows = result.all()
-    qa_list = [{"question": r.question, "answer": r.answer} for r in qa_rows]
-
-    result = await db.execute(
-        select(Card.round).where(Card.project_id == pid).order_by(Card.round.desc()).limit(1)
-    )
-    max_round = result.scalar_one_or_none() or 1
-
-    context_str = await _get_project_context(db, pid)
-    eval_result = evaluate_and_generate(
-        project_type=project_row.project_type,
-        description=project_row.description,
-        qa_rows=qa_list,
-        project_id=str(pid),
-        next_round=max_round + 1,
-        api_key=api_key or None,
-        qa_history_override=context_str,
-    )
-
-    if eval_result["status"] == "complete":
-        # Learning projects: generate flashcards once when completeness is reached
-        if project_row.project_type == "learning":
-            has_flashcard = await db.execute(
-                select(Card.id).where(
-                    Card.project_id == pid, Card.type == "flashcard"
-                ).limit(1)
-            )
-            if not has_flashcard.scalar_one_or_none():
-                try:
-                    flash_cards = generate_flashcards(
-                        description=project_row.description,
-                        qa_rows=qa_list,
-                        project_id=str(pid),
-                        api_key=api_key or None,
-                    )
-                    for c in flash_cards:
-                        db.add(
-                            Card(
-                                id=uuid.UUID(c["id"]),
-                                project_id=pid,
-                                type="flashcard",
-                                question=c["question"],
-                                options=None,
-                                answer=c.get("answer"),
-                                topic=c.get("topic"),
-                                status=c["status"],
-                                round=c["round"],
-                                created_at=datetime.fromisoformat(c["created_at"]),
-                            )
-                        )
-                    await db.commit()
-                except Exception:
-                    pass  # do not fail the request if flashcard generation fails
-        return NextRoundResponse(status="complete", cards=[])
-
-    for c in eval_result["cards"]:
-        card = Card(
-            id=uuid.UUID(c["id"]),
-            project_id=pid,
-            type=c["type"],
-            question=c["question"],
-            options=_parse_card_options(c["options"]),
-            status=c["status"],
-            round=c["round"],
-            created_at=datetime.fromisoformat(c["created_at"]),
-        )
-        db.add(card)
-    await db.commit()
-
-    # Learning projects with at least 3 rounds: generate flashcards once if none exist
-    if project_row.project_type == "learning" and max_round >= 3:
-        has_flashcard = await db.execute(
-            select(Card.id).where(
-                Card.project_id == pid, Card.type == "flashcard"
-            ).limit(1)
-        )
-        if not has_flashcard.scalar_one_or_none():
-            try:
-                flash_cards = generate_flashcards(
-                    description=project_row.description,
-                    qa_rows=qa_list,
-                    project_id=str(pid),
-                    api_key=api_key or None,
+    ids = [parse_uuid(a.card_id) for a in body.answers]
+    cards = {
+        c.id: c
+        for c in (
+            await db.scalars(
+                select(Card).where(
+                    Card.id.in_(ids),
+                    Card.project_id == project.id,
+                    Card.type.in_(QUESTION_TYPES),
                 )
-                for c in flash_cards:
-                    db.add(
-                        Card(
-                            id=uuid.UUID(c["id"]),
-                            project_id=pid,
-                            type="flashcard",
-                            question=c["question"],
-                            options=None,
-                            answer=c.get("answer"),
-                            topic=c.get("topic"),
-                            status=c["status"],
-                            round=c["round"],
-                            created_at=datetime.fromisoformat(c["created_at"]),
-                        )
-                    )
-                await db.commit()
-            except Exception:
-                pass
-
-    result = await db.execute(
-        select(Card)
-        .where(Card.project_id == pid, Card.status != "answered")
-        .order_by(
-            (Card.status == "skipped").desc(),
-            Card.created_at,
+            )
+        ).all()
+    }
+    if len(cards) != len(set(ids)):
+        raise HTTPException(
+            status_code=404, detail={"code": "not_found", "message": "Card not found."}
+        )
+    for a, card_id in zip(body.answers, ids, strict=True):
+        card = cards[card_id]
+        if card.status == "answered":
+            continue  # answering twice (a retry after a dropped connection) is harmless
+        db.add(
+            Answer(card_id=card.id, project_id=project.id, answer=a.answer.strip(), created_at=now)
+        )
+        card.status = "answered"
+    await db.commit()
+    await _maybe_advance(db, project, background, key)
+    remaining = await db.scalar(
+        select(func.count())
+        .select_from(Card)
+        .where(
+            Card.project_id == project.id,
+            Card.status == "unanswered",
+            Card.type.in_(QUESTION_TYPES),
         )
     )
-    card_rows = result.scalars().all()
-    return NextRoundResponse(
-        status="continue",
-        cards=[_orm_to_card(r) for r in card_rows],
-    )
+    return AnswersResult(status=project.status, remaining=remaining or 0)
 
 
-DEFAULT_USER_ID = "default_user"
+@router.patch("/{project_id}/cards/{card_id}/skip")
+async def skip_card(
+    project_id: str,
+    card_id: str,
+    request: Request,
+    background: BackgroundTasks,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    project = await owned_project(db, user, project_id)
+    card = await owned_card(db, project, card_id)
+    if card.type in QUESTION_TYPES and card.status == "unanswered":
+        card.status = "skipped"
+        await db.commit()
+        key = anthropic_key(request)
+        if key and user.ai_consent_at:
+            await _maybe_advance(db, project, background, key)
+    return {"ok": True}
+
+
+@router.post("/{project_id}/cards/{card_id}/read")
+async def mark_read(
+    project_id: str,
+    card_id: str,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Mark a snippet card as read so it leaves the feed."""
+    project = await owned_project(db, user, project_id)
+    card = await owned_card(db, project, card_id)
+    if card.type == "snippet":
+        card.status = "read"
+        await db.commit()
+    return {"ok": True}
 
 
 @router.post("/{project_id}/flashcard-response")
 async def submit_flashcard_response(
     project_id: str,
     body: FlashcardResponseIn,
+    user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    pid = uuid.UUID(project_id)
-    cid = uuid.UUID(body.card_id)
-    result = await db.execute(
-        select(Card).where(Card.id == cid, Card.project_id == pid)
-    )
-    card = result.scalar_one_or_none()
-    if not card:
-        raise HTTPException(status_code=404, detail="Card not found")
+    project = await owned_project(db, user, project_id)
+    card = await owned_card(db, project, body.card_id)
     if card.type != "flashcard":
         raise HTTPException(
-            status_code=400, detail="Card is not a flashcard"
+            status_code=400, detail={"code": "invalid", "message": "Card is not a flashcard."}
         )
-
     now = datetime.now(timezone.utc)
-    if body.response == "knew":
-        next_review_at = None
-    elif body.response == "partly":
-        next_review_at = now + timedelta(days=1)
-    else:
-        next_review_at = now + timedelta(days=3)
-
     db.add(
         FlashcardResponse(
-            id=uuid.uuid4(),
-            card_id=cid,
-            project_id=pid,
-            user_id=DEFAULT_USER_ID,
+            card_id=card.id,
+            project_id=project.id,
             response=body.response,
-            next_review_at=next_review_at,
+            next_review_at=now + REVIEW_AFTER[body.response],
             created_at=now,
         )
     )
     await db.commit()
+    return {"ok": True, "next_review_at": (now + REVIEW_AFTER[body.response]).isoformat()}
+
+
+@router.post("/{project_id}/notes")
+async def add_note(
+    project_id: str,
+    body: NoteIn,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Something the user wants the agent to know, outside any question."""
+    project = await owned_project(db, user, project_id)
+    now = datetime.now(timezone.utc)
+    card = Card(
+        project_id=project.id,
+        type="note",
+        question="Note from the user",
+        status="answered",
+        round=0,
+        created_at=now,
+    )
+    db.add(card)
+    await db.flush()
+    db.add(Answer(card_id=card.id, project_id=project.id, answer=body.text.strip(), created_at=now))
+    await db.commit()
     return {"ok": True}
 
 
-@router.patch("/{project_id}/cards/{card_id}/skip")
-async def skip_card(
-    project_id: str, card_id: str, db: AsyncSession = Depends(get_db)
+# ---------------------------------------------------------------------------
+# Context and documents
+# ---------------------------------------------------------------------------
+
+
+@router.get("/{project_id}/context", response_model=ContextOut)
+async def get_context(
+    project_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)
 ):
+    project = await owned_project(db, user, project_id)
+    context, is_override = await pipeline.project_context(db, project.id)
+    return ContextOut(context=context, project_title=project.title, is_override=is_override)
+
+
+@router.put("/{project_id}/context", response_model=ContextOut)
+async def put_context(
+    project_id: str,
+    body: ContextUpdate,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    project = await owned_project(db, user, project_id)
+    now = datetime.now(timezone.utc)
+    existing = await db.get(ProjectContextOverride, project.id)
+    if existing:
+        await db.execute(
+            update(ProjectContextOverride)
+            .where(ProjectContextOverride.project_id == project.id)
+            .values(context=body.context, updated_at=now)
+        )
+    else:
+        db.add(ProjectContextOverride(project_id=project.id, context=body.context, updated_at=now))
+    await db.commit()
+    return ContextOut(context=body.context, project_title=project.title, is_override=True)
+
+
+@router.delete("/{project_id}/context/override")
+async def delete_context_override(
+    project_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)
+):
+    project = await owned_project(db, user, project_id)
     await db.execute(
-        update(Card)
-        .where(Card.id == uuid.UUID(card_id), Card.project_id == uuid.UUID(project_id))
-        .values(status="skipped")
+        delete(ProjectContextOverride).where(ProjectContextOverride.project_id == project.id)
     )
     await db.commit()
     return {"ok": True}
+
+
+async def _document_state(db: AsyncSession, project: Project) -> DocumentState:
+    doc = await db.scalar(
+        select(ProjectDocument)
+        .where(ProjectDocument.project_id == project.id)
+        .order_by(ProjectDocument.created_at.desc())
+        .limit(1)
+    )
+    generating, error = pipeline.document_job_state(project.id)
+    return DocumentState(
+        document=DocumentOut(
+            id=str(doc.id),
+            title=doc.title,
+            content=doc.content,
+            created_at=doc.created_at.isoformat(),
+        )
+        if doc
+        else None,
+        generating=generating,
+        error=error,
+    )
+
+
+@router.get("/{project_id}/document", response_model=DocumentState)
+async def get_document(
+    project_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)
+):
+    return await _document_state(db, await owned_project(db, user, project_id))
+
+
+@router.post("/{project_id}/document", response_model=DocumentState, status_code=202)
+async def generate_document(
+    project_id: str,
+    request: Request,
+    background: BackgroundTasks,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    project = await owned_project(db, user, project_id)
+    key = _ai_key(request, user)
+    answered = await db.scalar(
+        select(func.count()).select_from(Answer).where(Answer.project_id == project.id)
+    )
+    override = await db.get(ProjectContextOverride, project.id)
+    if not answered and override is None:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "not_enough_context",
+                "message": "Answer a few questions first so there's something to write up.",
+            },
+        )
+    if pipeline.start_document_job(project.id):
+        background.add_task(pipeline.run_document, project.id, key)
+    return await _document_state(db, project)

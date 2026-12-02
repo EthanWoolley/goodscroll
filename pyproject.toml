@@ -4,7 +4,7 @@
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-extend-exclude = [".venv", "app"]
+extend-exclude = [".venv", "app", "e2e"]
 
 [tool.ruff.lint]
 # pycodestyle (E/W), pyflakes (F), isort (I), flake8-bugbear (B).
@@ -16,7 +16,16 @@ select = ["E", "W", "F", "I", "B"]
 # time), and the seed script must extend sys.path before importing backend.
 "backend/main.py" = ["E402"]
 "scripts/seed_from_sqlite.py" = ["E402"]
+"scripts/claim_legacy_data.py" = ["E402"]
+"alembic/env.py" = ["E402"]
 
 [tool.ruff.lint.flake8-bugbear]
 # FastAPI's dependency-injection idiom: `db: AsyncSession = Depends(get_db)`.
 extend-immutable-calls = ["fastapi.Depends"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]
+pythonpath = [".", "tests"]

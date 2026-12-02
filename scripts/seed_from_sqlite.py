@@ -2,14 +2,16 @@
 """Seed PostgreSQL from an existing SQLite database.
 
 Usage:
-    python scripts/seed_from_sqlite.py [path/to/scroll.db]
+    python scripts/seed_from_sqlite.py --email you@example.com [path/to/scroll.db]
 
-Defaults to backend/scroll.db if no path is provided.
-Requires DATABASE_URL to be set in .env or environment.
+Every imported row is given to the account with that email, which must already
+exist (sign up in the app first). Defaults to backend/scroll.db if no path is
+provided. Requires DATABASE_URL in .env or the environment, and migrations
+applied (`alembic upgrade head`).
 """
+import argparse
 import asyncio
 import json
-import os
 import sqlite3
 import sys
 import uuid
@@ -22,16 +24,18 @@ load_dotenv()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from backend.config import get_settings
 from backend.db.models import (
     Answer,
-    Base,
     Card,
     Project,
     ProjectContextOverride,
     ProjectKeyword,
     RssFeed,
+    User,
     UserInterest,
     WikiCategoryRead,
     WikiInterestAnswer,
@@ -39,10 +43,7 @@ from backend.db.models import (
     WikipediaShown,
 )
 
-DATABASE_URL = os.getenv(
-    "DATABASE_URL",
-    "postgresql+asyncpg://postgres:password@localhost:5432/scrollapp",
-)
+DATABASE_URL = get_settings().database_url
 
 
 def _parse_ts(val: str | None) -> datetime:
@@ -97,17 +98,21 @@ def read_sqlite(db_path: str) -> dict:
     return data
 
 
-async def seed(data: dict) -> None:
+async def seed(data: dict, email: str) -> None:
     engine = create_async_engine(DATABASE_URL, echo=False)
     session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
     async with session_factory() as session:
+        owner = await session.scalar(select(User.id).where(User.email == email.strip().lower()))
+        if owner is None:
+            print(f"No account with email {email}. Sign up in the app first.")
+            await engine.dispose()
+            sys.exit(1)
         for row in data.get("projects", []):
             session.add(Project(
                 id=_parse_uuid(row["id"]),
+                user_id=owner,
+                status="active",
                 title=row["title"],
                 description=row["description"],
                 project_type=row["project_type"],
@@ -140,9 +145,9 @@ async def seed(data: dict) -> None:
             ))
         await session.commit()
 
-        for row in data.get("user_interests", []):
+        for row in data.get("user_interests", [])[:1]:
             session.add(UserInterest(
-                id=row["id"],
+                user_id=owner,
                 interests=_parse_json_list(row.get("interests")),
                 updated_at=_parse_ts(row["updated_at"]),
             ))
@@ -151,6 +156,7 @@ async def seed(data: dict) -> None:
         for row in data.get("rss_feeds", []):
             session.add(RssFeed(
                 id=_parse_uuid(row["id"]),
+                user_id=owner,
                 url=row["url"],
                 created_at=_parse_ts(row["created_at"]),
             ))
@@ -159,6 +165,7 @@ async def seed(data: dict) -> None:
         for row in data.get("wikipedia_shown", []):
             session.add(WikipediaShown(
                 id=_parse_uuid(row["id"]),
+                user_id=owner,
                 article_title=row["article_title"],
                 shown_at=_parse_ts(row["shown_at"]),
             ))
@@ -184,6 +191,7 @@ async def seed(data: dict) -> None:
         for row in data.get("wiki_interest_cards", []):
             session.add(WikiInterestCard(
                 id=_parse_uuid(row["id"]),
+                user_id=owner,
                 parent_category=row["parent_category"],
                 options=_parse_json_list(row.get("options")),
                 status=row.get("status", "unanswered"),
@@ -202,7 +210,7 @@ async def seed(data: dict) -> None:
 
         for row in data.get("wiki_category_reads", []):
             session.add(WikiCategoryRead(
-                user_id=row.get("user_id", "default_user"),
+                user_id=owner,
                 category_title=row["category_title"],
                 read_count=row.get("read_count", 0),
                 updated_at=_parse_ts(row["updated_at"]),
@@ -215,7 +223,11 @@ async def seed(data: dict) -> None:
 
 def main() -> None:
     default_path = Path(__file__).resolve().parent.parent / "backend" / "scroll.db"
-    db_path = sys.argv[1] if len(sys.argv) > 1 else str(default_path)
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("path", nargs="?", default=str(default_path))
+    parser.add_argument("--email", required=True, help="account that will own the data")
+    args = parser.parse_args()
+    db_path = args.path
 
     if not Path(db_path).exists():
         print(f"SQLite file not found: {db_path}")
@@ -227,7 +239,7 @@ def main() -> None:
     total = sum(len(v) for v in data.values())
     print(f"Found {total} rows across {len(data)} tables.")
 
-    asyncio.run(seed(data))
+    asyncio.run(seed(data, args.email))
 
 
 if __name__ == "__main__":

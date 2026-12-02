@@ -19,7 +19,7 @@ if ! docker ps --format '{{.Names}}' | grep -qx scrollapp-db; then
       -e POSTGRES_PASSWORD=password \
       -e POSTGRES_DB=scrollapp \
       -p 5432:5432 \
-      -d postgres:15
+      -d postgres:16
     echo "Created and started scrollapp-db"
   fi
   echo "Waiting for Postgres to accept connections..."
@@ -29,7 +29,7 @@ echo "PostgreSQL: OK"
 
 echo "==> 2. Environment"
 if [ ! -f .env ]; then
-  echo "Missing .env. Create it with ANTHROPIC_API_KEY and DATABASE_URL."
+  echo "Missing .env. Copy .env.example to .env and fill it in."
   exit 1
 fi
 echo ".env: OK"
@@ -44,10 +44,10 @@ alembic upgrade head
 echo "Migrations: OK"
 
 echo "==> 5. (Optional) Seed from SQLite"
-if [ -f backend/scroll.db ]; then
-  python scripts/seed_from_sqlite.py || true
+if [ -f backend/scroll.db ] && [ -n "$SEED_EMAIL" ]; then
+  python scripts/seed_from_sqlite.py --email "$SEED_EMAIL" || true
 else
-  echo "No backend/scroll.db; skipping seed"
+  echo "Skipping seed (needs backend/scroll.db and SEED_EMAIL set to an existing account)"
 fi
 
 echo "==> 6. Start server"
