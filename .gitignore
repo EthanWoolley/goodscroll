@@ -17,3 +17,5 @@ web-build/
 .cursor/
 .pytest_cache/
 .ruff_cache/
+e2e/screenshots/
+e2e/node_modules/

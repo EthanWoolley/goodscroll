@@ -1,159 +1,76 @@
-import React, { useEffect, useState } from "react";
-import {
-  View,
-  ActivityIndicator,
-  StyleSheet,
-} from "react-native";
-import AsyncStorage from "@react-native-async-storage/async-storage";
+import React, { useEffect } from "react";
+import { DarkTheme, NavigationContainer, type LinkingOptions } from "@react-navigation/native";
+import { StatusBar } from "expo-status-bar";
 import { useFonts } from "expo-font";
-import { NavigationContainer } from "@react-navigation/native";
-import { createNativeStackNavigator } from "@react-navigation/native-stack";
-import { createBottomTabNavigator } from "@react-navigation/bottom-tabs";
 import { SafeAreaProvider } from "react-native-safe-area-context";
-import HomeScreen from "./screens/HomeScreen";
-import CreateProjectScreen from "./screens/CreateProjectScreen";
-import FeedScreen from "./screens/FeedScreen";
-import IntegratedFeedScreen from "./screens/IntegratedFeedScreen";
-import WelcomeScreen from "./screens/WelcomeScreen";
-import InterestsScreen from "./screens/InterestsScreen";
-import FirstProjectPromptScreen from "./screens/FirstProjectPromptScreen";
-import SettingsScreen from "./screens/SettingsScreen";
-import ProjectContextScreen from "./screens/ProjectContextScreen";
-import { colors, fontFamily } from "./theme";
+import { View } from "react-native";
+import { RootNavigator, type RootParams } from "./navigation";
+import ErrorBoundary from "./components/ErrorBoundary";
+import { Loading } from "./components/ui";
+import { useSession } from "./store/session";
+import { colors } from "./theme";
 
-export type RootStackParamList = {
-  Onboarding: undefined;
-  Main: undefined;
+const theme = {
+  ...DarkTheme,
+  colors: {
+    ...DarkTheme.colors,
+    background: colors.background,
+    card: colors.surface,
+    border: colors.border,
+    text: colors.textPrimary,
+    primary: colors.accent,
+  },
 };
 
-export type TabParamList = {
-  Feed: undefined;
-  Projects: undefined;
+// Readable URLs on the web build (and deep links on phones).
+const linking: LinkingOptions<RootParams> = {
+  prefixes: [],
+  config: {
+    screens: {
+      SignIn: "signin",
+      SignUp: "signup",
+      ForgotPassword: "reset",
+      Welcome: "welcome",
+      AiSetup: "setup/key",
+      Interests: "setup/interests",
+      FirstProject: "setup/project",
+      Tabs: { path: "", screens: { Feed: "", Projects: "projects", Saved: "saved", Settings: "settings" } } as never,
+      ProjectForm: "project/edit",
+      ProjectDetail: "project/:projectId",
+      ProjectCards: "project/:projectId/cards",
+      Context: "project/:projectId/context",
+      Document: "project/:projectId/document",
+      Feeds: "settings/feeds",
+      ChangePassword: "settings/password",
+      DeleteAccount: "settings/delete",
+    },
+  },
 };
-
-export type ProjectsStackParamList = {
-  Home: undefined;
-  CreateProject: undefined;
-  Feed: { projectId: string };
-  ProjectContext: { projectId: string };
-  Settings: undefined;
-};
-
-export type OnboardingStackParamList = {
-  Welcome: undefined;
-  Interests: undefined;
-  FirstProjectPrompt: undefined;
-};
-
-const RootStack = createNativeStackNavigator<RootStackParamList>();
-const Tab = createBottomTabNavigator<TabParamList>();
-const ProjectsStack = createNativeStackNavigator<ProjectsStackParamList>();
-const OnboardingStack = createNativeStackNavigator<OnboardingStackParamList>();
-
-const ONBOARDING_KEY = "has_seen_onboarding";
-
-function OnboardingNavigator() {
-  return (
-    <OnboardingStack.Navigator
-      screenOptions={{ headerShown: false, contentStyle: { backgroundColor: colors.background } }}
-    >
-      <OnboardingStack.Screen name="Welcome" component={WelcomeScreen} />
-      <OnboardingStack.Screen name="Interests" component={InterestsScreen} />
-      <OnboardingStack.Screen name="FirstProjectPrompt" component={FirstProjectPromptScreen} />
-    </OnboardingStack.Navigator>
-  );
-}
-
-function ProjectsNavigator() {
-  return (
-    <ProjectsStack.Navigator
-      screenOptions={{ headerShown: false, contentStyle: { backgroundColor: colors.background } }}
-    >
-      <ProjectsStack.Screen name="Home" component={HomeScreen} />
-      <ProjectsStack.Screen
-        name="CreateProject"
-        component={CreateProjectScreen}
-        options={{ animation: "slide_from_bottom" }}
-      />
-      <ProjectsStack.Screen
-        name="Feed"
-        component={FeedScreen}
-        options={{ animation: "slide_from_right" }}
-      />
-      <ProjectsStack.Screen
-        name="ProjectContext"
-        component={ProjectContextScreen}
-      />
-      <ProjectsStack.Screen name="Settings" component={SettingsScreen} />
-    </ProjectsStack.Navigator>
-  );
-}
-
-function MainTabs() {
-  return (
-    <Tab.Navigator
-      screenOptions={{
-        headerShown: false,
-        tabBarStyle: { backgroundColor: colors.surface, borderTopColor: colors.border, borderTopWidth: 1 },
-        tabBarActiveTintColor: colors.textPrimary,
-        tabBarInactiveTintColor: colors.textSecondary,
-        tabBarLabelStyle: { fontFamily },
-      }}
-    >
-      <Tab.Screen name="Feed" component={IntegratedFeedScreen} />
-      <Tab.Screen name="Projects" component={ProjectsNavigator} />
-    </Tab.Navigator>
-  );
-}
 
 export default function App() {
   const [fontsLoaded] = useFonts({
     "NectoMono-Regular": require("./assets/NectoMono-Regular.otf"),
   });
-
-  const [ready, setReady] = useState(false);
-  const [showOnboarding, setShowOnboarding] = useState(true);
+  const init = useSession((s) => s.init);
 
   useEffect(() => {
-    AsyncStorage.getItem(ONBOARDING_KEY).then((value) => {
-      setShowOnboarding(value !== "true");
-      setReady(true);
-    });
-  }, []);
-
-  if (!ready || !fontsLoaded) {
-    return (
-      <SafeAreaProvider>
-        <View style={styles.loading}>
-          <ActivityIndicator size="large" color={colors.accent} />
-        </View>
-      </SafeAreaProvider>
-    );
-  }
+    void init();
+  }, [init]);
 
   return (
     <SafeAreaProvider>
-      <NavigationContainer>
-        <RootStack.Navigator
-          initialRouteName={showOnboarding ? "Onboarding" : "Main"}
-          screenOptions={{
-            headerShown: false,
-            contentStyle: { backgroundColor: colors.background },
-          }}
-        >
-          <RootStack.Screen name="Onboarding" component={OnboardingNavigator} />
-          <RootStack.Screen name="Main" component={MainTabs} />
-        </RootStack.Navigator>
-      </NavigationContainer>
+      <StatusBar style="light" />
+      <ErrorBoundary>
+        {fontsLoaded ? (
+          <NavigationContainer theme={theme} linking={linking} documentTitle={{ formatter: () => "GoodScroll" }}>
+            <RootNavigator />
+          </NavigationContainer>
+        ) : (
+          <View style={{ flex: 1, backgroundColor: colors.background }}>
+            <Loading />
+          </View>
+        )}
+      </ErrorBoundary>
     </SafeAreaProvider>
   );
 }
-
-const styles = StyleSheet.create({
-  loading: {
-    flex: 1,
-    justifyContent: "center",
-    alignItems: "center",
-    backgroundColor: colors.background,
-  },
-});

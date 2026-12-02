@@ -70,7 +70,15 @@ app.add_middleware(
     allow_origins=settings.cors_origins,
     allow_credentials=False,
     allow_methods=["*"],
-    allow_headers=["Authorization", "Content-Type", "X-Anthropic-Key"],
+    # The last four are sent by the app's server-sent events client.
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-Anthropic-Key",
+        "Cache-Control",
+        "X-Requested-With",
+        "Last-Event-ID",
+    ],
 )
 
 

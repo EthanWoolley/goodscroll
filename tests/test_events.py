@@ -40,3 +40,15 @@ def test_format_event():
 
 async def test_events_endpoint_needs_auth(client):
     assert (await client.get("/events")).status_code == 401
+
+
+async def test_events_preflight_allows_the_sse_client_headers(client):
+    r = await client.options(
+        "/events",
+        headers={
+            "Origin": "http://localhost:8081",
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "authorization,cache-control,x-requested-with",
+        },
+    )
+    assert r.status_code == 200

@@ -8,5 +8,8 @@ export const colors = {
   textPrimary: "#f0f0f0",
   textSecondary: "#888888",
   accent: "#ffffff",
-  destructive: "#cc3333",
+  destructive: "#e05555",
+  success: "#5fbf7a",
 } as const;
+
+export const space = { xs: 4, sm: 8, md: 16, lg: 24, xl: 32 } as const;

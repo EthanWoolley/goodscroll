@@ -1,235 +1,150 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import {
-  View,
-  Text,
-  StyleSheet,
-  ActivityIndicator,
-  Alert,
-  KeyboardAvoidingView,
-  Platform,
-  TouchableOpacity,
-} from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
-import type { NativeStackScreenProps } from "@react-navigation/native-stack";
-import { useProjectStore } from "../store/useProjectStore";
-import CardSwiper from "../components/CardSwiper";
-import CompletionCard from "../components/CompletionCard";
-import type { ProjectsStackParamList } from "../App";
-import type { FeedCard } from "../api/client";
-import { isRssCard } from "../api/client";
-import { colors, fontFamily } from "../theme";
+import { useFocusEffect } from "@react-navigation/native";
+import { Pressable, View } from "react-native";
+import { api, errorMessage, type Project } from "../api/client";
+import FeedCard from "../components/cards/FeedCard";
+import CardDeck from "../components/CardDeck";
+import { Empty, ErrorText, Loading, Notice, Screen, T } from "../components/ui";
+import { itemKey, useDeck } from "../lib/deck";
+import { useServerEvent } from "../lib/events";
+import { useNav } from "../navigation";
+import { useSession } from "../store/session";
+import { space } from "../theme";
 
-type Props = NativeStackScreenProps<ProjectsStackParamList, "Feed">;
+const REFILL_GAP_MS = 15_000;
 
-export default function FeedScreen({ route, navigation }: Props) {
-  const { projectId } = route.params;
-  const { cards, loadCards, submitAnswers, skipCard, loading, projects, fetchProjects } =
-    useProjectStore();
+export default function FeedScreen() {
+  const nav = useNav();
+  const apiKey = useSession((s) => s.apiKey);
+  const consent = useSession((s) => !!s.user?.ai_consent);
+  const deck = useDeck({ onWriteDocument: (id) => nav.navigate("Document", { projectId: id, write: true }) });
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const lastFetch = useRef(0);
+  const { merge, items, index } = deck;
 
-  const projectTitle = projects.find((p) => p.id === projectId)?.title;
-
-  const [localCards, setLocalCards] = useState<FeedCard[]>([]);
-  const [currentIndex, setCurrentIndex] = useState(0);
-  const [isComplete, setIsComplete] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const answeredRef = useRef<{ card_id: string; answer: string }[]>([]);
-
-  useEffect(() => {
-    fetchProjects();
-    loadCards(projectId);
-  }, [projectId, fetchProjects, loadCards]);
-
-  useEffect(() => {
-    setLocalCards(cards);
-    setCurrentIndex(0);
-    answeredRef.current = [];
-  }, [cards]);
-
-  const currentCard: FeedCard | undefined = localCards[currentIndex];
-  const previousCard: FeedCard | undefined = currentIndex > 0 ? localCards[currentIndex - 1] : undefined;
-  const nextCard: FeedCard | undefined =
-    currentIndex < localCards.length - 1 ? localCards[currentIndex + 1] : undefined;
-  const isLastCard = currentIndex >= localCards.length - 1;
-
-  const handleAnswer = useCallback(
-    async (answer: string) => {
-      if (!currentCard) return;
-      if (isRssCard(currentCard)) {
-        setCurrentIndex((i) => i + 1);
-        return;
-      }
-      if (answer === "") {
-        try {
-          await skipCard(projectId, currentCard.id);
-        } catch {}
-        if (isLastCard) {
-          if (answeredRef.current.length > 0) {
-            await flushAnswers();
-          } else {
-            await loadCards(projectId);
-          }
-        } else {
-          setCurrentIndex((i) => i + 1);
-        }
-        return;
-      }
-      answeredRef.current.push({ card_id: currentCard.id, answer });
-      if (isLastCard) {
-        await flushAnswers();
-      } else {
-        setCurrentIndex((i) => i + 1);
+  const load = useCallback(
+    async (replace: boolean) => {
+      lastFetch.current = Date.now();
+      try {
+        const [feed, list] = await Promise.all([api.feed(), api.projects()]);
+        merge(feed, replace);
+        setProjects(list);
+        setError(null);
+      } catch (err) {
+        setError(errorMessage(err));
+      } finally {
+        setLoading(false);
       }
     },
-    [currentCard, isLastCard, projectId, skipCard, loadCards]
+    [merge]
   );
 
-  const handleSkip = useCallback(async () => {
-    if (!currentCard) return;
-    if (isRssCard(currentCard)) {
-      setLocalCards((prev) => {
-        const next = [...prev];
-        const [removed] = next.splice(currentIndex, 1);
-        next.push(removed);
-        return next;
-      });
-      return;
+  useEffect(() => {
+    void load(true);
+  }, [load]);
+
+  // New cards from the server join the end of the deck.
+  useServerEvent(["cards_ready", "project_complete", "project_updated"], () => void load(false));
+
+  // Coming back to the tab, or nearing the end: top up without losing your place.
+  useFocusEffect(
+    useCallback(() => {
+      if (Date.now() - lastFetch.current > REFILL_GAP_MS) void load(false);
+    }, [load])
+  );
+  useEffect(() => {
+    if (items.length && index >= items.length - 2 && Date.now() - lastFetch.current > REFILL_GAP_MS) {
+      void load(false);
     }
-    try {
-      await skipCard(projectId, currentCard.id);
-    } catch {}
+  }, [index, items.length, load]);
 
-    if (isLastCard) {
-      if (answeredRef.current.length > 0) {
-        await flushAnswers();
-      } else {
-        await loadCards(projectId);
-      }
-    } else {
-      setCurrentIndex((i) => i + 1);
-    }
-  }, [currentCard, isLastCard, projectId, currentIndex]);
+  const generating = projects.filter((p) => p.status === "generating");
+  const failed = projects.filter((p) => p.status === "error");
+  const aiReady = !!apiKey && consent;
 
-  const handleGoBack = useCallback(() => {
-    setCurrentIndex((i) => Math.max(0, i - 1));
-  }, []);
+  const banners = (
+    <View>
+      {!aiReady ? (
+        <Notice action="Set up" onAction={() => nav.navigate("AiSetup", { fromSettings: true })}>
+          {apiKey ? "Turn on data sharing to get project cards." : "Add your Anthropic key to get project cards."}
+        </Notice>
+      ) : null}
+      {failed.map((p) => (
+        <Notice key={p.id} tone="error" action="Open" onAction={() => nav.navigate("ProjectDetail", { projectId: p.id })}>
+          {p.title}: {p.last_error ?? "generation failed."}
+        </Notice>
+      ))}
+    </View>
+  );
 
-  const handleSwipeUp = useCallback(() => {
-    if (isRssCard(currentCard)) {
-      handleAnswer("");
-    } else {
-      handleSkip();
-    }
-  }, [currentCard, handleAnswer, handleSkip]);
-
-  const flushAnswers = async () => {
-    if (answeredRef.current.length === 0) return;
-    setSubmitting(true);
-    try {
-      const status = await submitAnswers(projectId, answeredRef.current);
-      answeredRef.current = [];
-      if (status === "complete") {
-        setIsComplete(true);
-      }
-    } catch (e: any) {
-      Alert.alert("Error", e.message || "Failed to submit answers");
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  if (loading && localCards.length === 0) {
+  if (loading) {
     return (
-      <SafeAreaView style={styles.centered}>
-        <ActivityIndicator size="large" color={colors.accent} />
-        <Text style={styles.loadingText}>Loading cards...</Text>
-      </SafeAreaView>
-    );
-  }
-
-  if (submitting) {
-    return (
-      <SafeAreaView style={styles.centered}>
-        <ActivityIndicator size="large" color={colors.accent} />
-        <Text style={styles.loadingText}>Generating next round...</Text>
-      </SafeAreaView>
-    );
-  }
-
-  if (isComplete) {
-    return (
-      <SafeAreaView style={styles.centered}>
-        <CompletionCard onGoHome={() => navigation.navigate("Home")} />
-      </SafeAreaView>
-    );
-  }
-
-  if (!currentCard) {
-    return (
-      <SafeAreaView style={styles.centered}>
-        <CompletionCard onGoHome={() => navigation.navigate("Home")} />
-      </SafeAreaView>
+      <Screen scroll={false}>
+        <Loading />
+      </Screen>
     );
   }
 
   return (
-    <SafeAreaView style={styles.safe}>
-      <KeyboardAvoidingView
-        style={styles.safe}
-        behavior={Platform.OS === "ios" ? "padding" : "height"}
-        keyboardVerticalOffset={Platform.OS === "ios" ? 60 : 0}
-      >
-        <View style={styles.headerRow}>
-          <View style={styles.spacer} />
-          <TouchableOpacity
-            onPress={() => navigation.navigate("ProjectContext", { projectId })}
-            hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-          >
-            <Text style={styles.contextLink}>View context</Text>
-          </TouchableOpacity>
-        </View>
-        <CardSwiper
-          key={currentCard.id}
-          card={currentCard}
-          previousCard={previousCard}
-          nextCard={nextCard}
-          onSwipeUp={handleSwipeUp}
-          onSwipeDown={handleGoBack}
-          onAnswer={handleAnswer}
-          onSkip={handleSkip}
-          projectTitle={projectTitle}
+    <Screen scroll={false} padded={false}>
+      <View style={{ paddingHorizontal: space.md, paddingTop: space.sm, maxWidth: 640, width: "100%", alignSelf: "center" }}>
+        {banners}
+      </View>
+      {!items.length && !generating.length ? (
+        <Empty
+          title={error ? "Couldn't load your feed" : projects.length ? "You're all caught up" : "Nothing here yet"}
+          body={
+            error ??
+            (projects.length
+              ? "New questions arrive as Claude reads your answers. Add interests or RSS feeds for more to read."
+              : "Start a project and GoodScroll will ask you about it here. Add interests or RSS feeds for reading between questions.")
+          }
+          action={error ? "Try again" : projects.length ? "Refresh" : "New project"}
+          onAction={error || projects.length ? () => void load(true) : () => nav.navigate("ProjectForm")}
+          secondary="Add interests"
+          onSecondary={() => nav.navigate("Interests", { fromSettings: true })}
         />
-      </KeyboardAvoidingView>
-    </SafeAreaView>
+      ) : (
+        <CardDeck
+          ref={deck.deck}
+          items={items}
+          index={index}
+          onIndexChange={deck.onIndexChange}
+          keyOf={itemKey}
+          toolbar={
+            <View>
+              <Pressable onPress={() => void load(true)} accessibilityRole="button" accessibilityLabel="Refresh feed" hitSlop={8}>
+                <T bold>Feed ↻</T>
+              </Pressable>
+              {generating.length ? (
+                <T size={12} muted numberOfLines={1}>
+                  Writing questions for {generating.map((p) => p.title).join(", ")}…
+                </T>
+              ) : null}
+              <ErrorText message={deck.actionError} />
+            </View>
+          }
+          renderItem={(item) => (
+            <FeedCard item={item} busy={deck.busyKey === itemKey(item)} onAction={(a) => void deck.act(item, a)} />
+          )}
+          renderEnd={() =>
+            generating.length ? (
+              <Loading label="Claude is writing your next questions. They'll appear here." />
+            ) : (
+              <Empty
+                title="You're all caught up"
+                body="New questions arrive as Claude reads your answers."
+                action="Refresh"
+                onAction={() => void load(true)}
+                secondary="New project"
+                onSecondary={() => nav.navigate("ProjectForm")}
+              />
+            )
+          }
+        />
+      )}
+    </Screen>
   );
 }
-
-const styles = StyleSheet.create({
-  safe: { flex: 1, backgroundColor: colors.background },
-  centered: {
-    flex: 1,
-    backgroundColor: colors.background,
-    justifyContent: "center",
-    alignItems: "center",
-  },
-  loadingText: {
-    marginTop: 16,
-    fontSize: 15,
-    color: colors.textSecondary,
-    fontFamily,
-  },
-  headerRow: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    paddingHorizontal: 24,
-    paddingTop: 12,
-  },
-  spacer: {
-    flex: 1,
-  },
-  contextLink: {
-    fontSize: 14,
-    color: colors.textSecondary,
-    fontFamily,
-  },
-});
