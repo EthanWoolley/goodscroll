@@ -46,11 +46,39 @@ const text = (t) => visible(page.getByText(t, { exact: false })).first();
 const field = (label) => visible(page.getByLabel(label, { exact: true })).first();
 const role = (r, name) => visible(page.getByRole(r, name ? { name, exact: true } : {})).first();
 
+/** True if the element is inside the viewport (neighbouring cards sit just off it). */
+async function onScreen(locator) {
+  const box = await locator.boundingBox({ timeout: 500 }).catch(() => null);
+  const view = page.viewportSize();
+  return !!box && box.y >= 0 && box.y < view.height;
+}
+
+/**
+ * Move through the deck until the card on screen is a project question.
+ * Wikipedia and RSS cards are mixed in (CI can reach Wikipedia), so the
+ * question isn't always first. Only the current card is exposed to assistive
+ * tech, so a reachable "Answer" button means a question is on screen.
+ */
+async function goToQuestion(timeout = 20000) {
+  const deadline = Date.now() + timeout;
+  const answer = button("Answer");
+  // Give a card that is sliding in after the last answer time to settle,
+  // so we don't skip past a question mid-animation.
+  let forward = true;
+  while (Date.now() < deadline) {
+    if (await answer.waitFor({ timeout: 2500 }).then(() => true, () => false)) return;
+    const step = button(forward ? "Next card" : "Previous card");
+    if (await step.isEnabled().catch(() => false)) {
+      await step.click();
+    } else {
+      forward = !forward; // Reached one end of the deck: search the other way.
+    }
+  }
+  throw new Error("No question card came up");
+}
+
 async function answerVisibleCard() {
-  // The deck renders the current card plus its neighbours; act on the one
-  // with enabled buttons.
-  // Wait for the current card's Answer button, then fill whichever kind it is.
-  await button("Answer").waitFor();
+  await goToQuestion();
   const choice = role("radio");
   if (await choice.isVisible().catch(() => false)) {
     await choice.click();
@@ -120,6 +148,7 @@ async function main() {
   });
 
   await check("save a card, then answer the first round", async () => {
+    await goToQuestion();
     await button("Save").click();
     await button("Unsave").waitFor();
     for (let i = 0; i < 4; i++) {
@@ -219,15 +248,19 @@ async function main() {
   await check("feed shows the RSS article", async () => {
     await role("tab", "Feed").click();
     await button("Refresh feed").click();
-    for (let i = 0; i < 12; i++) {
-      // Only the current card is exposed to assistive tech, so "Read" (and its
-      // label) being reachable means the article is the card on screen.
-      if (await button("Read").isVisible().catch(() => false)) {
-        await text("First post").waitFor();
-        await text("Hello from the fixture feed").waitFor();
+    for (let i = 0; i < 25; i++) {
+      // Wikipedia cards have a Read button too, so check the article is the
+      // card in view.
+      if (await onScreen(text("Hello from the fixture feed"))) {
+        await button("Read").waitFor();
         return;
       }
-      await button("Next card").click();
+      const next = button("Next card");
+      if (!(await next.isEnabled().catch(() => false))) {
+        await page.waitForTimeout(1000); // Feed still loading.
+        continue;
+      }
+      await next.click();
       await page.waitForTimeout(300);
     }
     throw new Error("RSS article never came up");
