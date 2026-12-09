@@ -1,0 +1,65 @@
+# Render Blueprint: the API, its database and the web build of the app.
+# New > Blueprint in the Render dashboard, then pick this repository.
+# Values marked `sync: false` are asked for when you first apply it.
+# Check plan names and prices against Render's current pricing before applying.
+databases:
+  - name: goodscroll-db
+    databaseName: goodscroll
+    plan: basic-256mb
+
+services:
+  - type: web
+    name: goodscroll-api
+    runtime: docker
+    plan: starter
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: goodscroll-db
+          property: connectionString
+      - key: ENVIRONMENT
+        value: production
+      - key: FORWARDED_HOPS
+        value: "1"
+      # The web app's address, e.g. https://goodscroll-web.onrender.com
+      - key: CORS_ORIGINS
+        sync: false
+      - key: CONTACT_EMAIL
+        sync: false
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: SMTP_FROM
+        sync: false
+      - key: SENTRY_DSN
+        sync: false
+      - key: WIKIPEDIA_USER_AGENT
+        sync: false
+
+  - type: web
+    name: goodscroll-web
+    runtime: static
+    rootDir: app
+    buildCommand: npm ci && npx expo export --platform web --output-dir dist
+    staticPublishPath: dist
+    envVars:
+      # The API's address, e.g. https://goodscroll-api.onrender.com
+      - key: EXPO_PUBLIC_API_URL
+        sync: false
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    headers:
+      - path: /*
+        name: X-Frame-Options
+        value: DENY
+      - path: /*
+        name: Referrer-Policy
+        value: strict-origin-when-cross-origin

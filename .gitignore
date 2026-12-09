@@ -14,3 +14,8 @@ dist/
 *.orig.*
 web-build/
 .DS_Store
+.cursor/
+.pytest_cache/
+.ruff_cache/
+e2e/screenshots/
+e2e/node_modules/

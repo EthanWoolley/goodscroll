@@ -1,0 +1,12 @@
+{
+  "name": "goodscroll-e2e",
+  "private": true,
+  "type": "module",
+  "description": "End-to-end walk through the web build. See e2e/README.md.",
+  "scripts": {
+    "test": "node run.mjs"
+  },
+  "dependencies": {
+    "playwright": "1.63.0"
+  }
+}

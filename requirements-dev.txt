@@ -1,3 +1,5 @@
 # Developer tooling. Runtime dependencies live in backend/requirements.txt.
 -r backend/requirements.txt
 ruff>=0.14
+pytest>=8.3
+pytest-asyncio>=0.25

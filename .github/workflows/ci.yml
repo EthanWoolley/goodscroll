@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
       - name: Install ruff
         run: pip install ruff
       - name: Run ruff
@@ -35,3 +35,84 @@ jobs:
         run: npm ci
       - name: Run tsc
         run: npm run typecheck
+
+  pytest:
+    name: Backend tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: scrollapp_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready --health-interval 2s --health-timeout 3s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Run pytest
+        run: pytest -q
+
+  e2e:
+    name: End-to-end (web build)
+    runs-on: ubuntu-latest
+    needs: [pytest, tsc]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: scrollapp
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready --health-interval 2s --health-timeout 3s --health-retries 30
+    env:
+      DATABASE_URL: postgresql+asyncpg://postgres:password@localhost:5432/scrollapp
+      GOODSCROLL_FAKE_LLM: "1"
+      ALLOW_PRIVATE_FEED_HOSTS: "1"
+      EXPO_PUBLIC_API_URL: http://127.0.0.1:8000
+      CI: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Install backend
+        run: pip install -r requirements-dev.txt && alembic upgrade head
+      - name: Build the web app
+        working-directory: app
+        run: npm ci && npx expo export --platform web --output-dir dist
+      - name: Install Playwright
+        working-directory: e2e
+        run: npm install && npx playwright install --with-deps chromium
+      - name: Run
+        run: |
+          uvicorn backend.main:app --port 8000 > api.log 2>&1 &
+          node e2e/serve.mjs app/dist 8081 > web.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf localhost:8000/health && break; sleep 1; done
+          API_LOG=api.log node e2e/run.mjs
+      - name: Keep screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e
+          path: |
+            e2e/screenshots
+            api.log
+            web.log

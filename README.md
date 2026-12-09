@@ -1,22 +1,38 @@
 # GoodScroll
 
-AI-powered project assistant that generates targeted question cards to extract context about your projects.
+A scrolling feed that moves your projects forward. Tell it what you're making
+or learning; Claude asks you sharp questions one card at a time, works out when
+it understands the project, and writes it up as a brief. Between questions the
+feed mixes in flashcards, short explainers, Wikipedia articles and your RSS
+feeds.
 
 The product specification lives in [scroll-app-spec.md](scroll-app-spec.md).
+[LAUNCH.md](LAUNCH.md) lists what's left to do before real users arrive.
+
+## How it fits together
+
+- **App** (`app/`): React Native and Expo, one codebase for iOS, Android and
+  the web. Users sign in with email and password.
+- **API** (`backend/`): FastAPI on PostgreSQL. AI work runs in background jobs;
+  the app hears about results over server-sent events (`GET /events`).
+- **AI**: Claude via the Anthropic API, `claude-opus-5-5` by default
+  (`ANTHROPIC_MODEL` changes it). Users bring their own Anthropic key: the app
+  keeps it in the device keychain and sends it with each AI request. The server
+  never stores it.
 
 ## Requirements
 
-- Python 3.11 or newer
-- Node.js 20 or newer (Node 22 is what CI uses)
+- Python 3.12 or newer
+- Node.js 20 or newer (CI uses 22)
 - Docker, for the local PostgreSQL instance
-- An Anthropic API key
+- An Anthropic API key, to try the real thing (`make api-demo` runs without one)
 
-## Quick Start
+## Quick start
 
 ```bash
 make install                 # virtualenv + Python deps + npm install
-make db                      # start PostgreSQL in Docker
-cp .env.example .env         # then edit .env and set a real ANTHROPIC_API_KEY
+make db                      # start PostgreSQL 16 in Docker
+cp .env.example .env         # the defaults work locally
 make migrate                 # apply database migrations
 make api                     # serve the API on http://localhost:8000
 ```
@@ -24,118 +40,66 @@ make api                     # serve the API on http://localhost:8000
 Then, in a second terminal:
 
 ```bash
-cp app/.env.example app/.env # optional; the default already points at localhost
 make web                     # start the Expo app in the browser
 ```
 
-Run `make check` to lint the Python and typecheck the TypeScript.
+Create an account, paste your Anthropic key when asked, and start a project.
 
-The rest of this file spells out what those targets do, in case you would rather
-run the steps by hand.
+To try everything without an Anthropic key or spending tokens, run
+`make api-demo` instead of `make api`. Claude is swapped for canned answers and
+any key is accepted (one starting with `bad` is rejected, to show the error).
 
-## PostgreSQL
+Password reset emails need SMTP settings in `.env`. Without them the email,
+including its code, is written to the API's log.
 
-Start a local PostgreSQL instance (Docker recommended):
-
-```bash
-docker run --name scrollapp-db \
-  -e POSTGRES_PASSWORD=password \
-  -e POSTGRES_DB=scrollapp \
-  -p 5432:5432 \
-  -d postgres:15
-```
-
-The container takes a couple of seconds to start accepting connections. If the
-migration step below fails with a connection error, wait and run it again.
-
-Once the container exists, restart it later with `docker start scrollapp-db`
-(which is what `make db` does).
-
-## Backend
+## Phones
 
 ```bash
-# Create a virtual environment and install dependencies
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements-dev.txt   # runtime deps plus ruff
+cd app && npx expo start
 ```
 
-Use `pip install -r backend/requirements.txt` instead if you want the runtime
-dependencies only, without the linter.
-
-```bash
-# Configure environment
-cp .env.example .env
-```
-
-Open `.env` and replace the `ANTHROPIC_API_KEY` placeholder with a real key.
-`DATABASE_URL` already matches the Docker command above, so you can leave it
-alone. `.env` is gitignored; never commit it.
-
-The API also accepts a per-request key via the `X-Anthropic-Key` header, which
-the app sends when you set one in its Settings screen. A key must be available
-by one route or the other before card generation will work.
-
-```bash
-# Run database migrations
-alembic upgrade head
-
-# (Optional) Seed from an existing SQLite database
-python scripts/seed_from_sqlite.py          # defaults to backend/scroll.db
-# python scripts/seed_from_sqlite.py /path/to/scroll.db
-
-# Run the server
-uvicorn backend.main:app --reload
-```
-
-The API runs at `http://localhost:8000`, with interactive docs at
-`http://localhost:8000/docs`.
-
-`scripts/launch_backend.sh` runs all of the above in order — container,
-migrations, optional seed, then uvicorn — if you would rather have one command.
-
-## Frontend
-
-```bash
-cd app
-npm install
-npx expo start
-```
-
-Scan the QR code with Expo Go, or press `i` for iOS simulator / `w` for web.
-
-The app talks to `http://127.0.0.1:8000` by default, which is correct for web
-and for simulators running on the same machine. To point it somewhere else —
-a physical device, for instance, where `127.0.0.1` is the phone itself — copy
-`app/.env.example` to `app/.env` and set your machine's LAN IP:
+Scan the QR code with Expo Go. The app talks to `http://127.0.0.1:8000` by
+default, which on a phone is the phone itself; copy `app/.env.example` to
+`app/.env` and set your computer's LAN address:
 
 ```bash
 EXPO_PUBLIC_API_URL=http://192.168.1.42:8000
 ```
 
 Restart the Expo dev server after changing `app/.env`; the value is compiled
-into the bundle at build time, so a hot reload will not pick it up.
+into the bundle. The API also needs to listen beyond localhost:
+`scripts/launch_backend.sh` does that.
 
-## Checks
+## Tests and checks
 
 ```bash
-make check
+make check                   # ruff + TypeScript
+make test                    # backend tests against PostgreSQL
+make e2e                     # Playwright walk through the web build
 ```
 
-That runs `ruff check .` over the Python tree and `tsc --noEmit` over the app.
-Both also run in CI on every push (`.github/workflows/ci.yml`). There is no
-automated test suite yet.
+`make test` needs a `scrollapp_test` database it can wipe (create it once with
+`createdb -h localhost -U postgres scrollapp_test`, or set `TEST_DATABASE_URL`).
+`make e2e` needs `make api-demo` running; see [e2e/README.md](e2e/README.md).
+CI runs all of them on every push.
 
-## Architecture
+## Deploying
 
-- **Frontend:** React Native + Expo (TypeScript), Zustand for state, React Navigation
-- **Backend:** Python, FastAPI, PostgreSQL, SQLAlchemy (async), Alembic
-- **AI:** Anthropic Claude claude-sonnet-4-6 for question generation and completeness evaluation
+- `Dockerfile` builds the API. On start it runs migrations, then serves on
+  `$PORT` with one process (live updates and rate limits live in memory).
+- `docker-compose.yml` runs PostgreSQL and the API together locally.
+- `render.yaml` is a Render Blueprint for the API, its database and the web
+  build of the app as a static site.
+- `app/eas.json` has Expo build profiles for TestFlight and Play Store builds.
 
-## Core Loop
+[LAUNCH.md](LAUNCH.md) walks through the order.
 
-1. Create a project with a description
-2. AI generates 4–6 targeted question cards
-3. Swipe through cards — answer or skip
-4. Answers feed back into AI to generate the next round
-5. Loop terminates when the AI determines sufficient context exists
+## Core loop
+
+1. Create a project with a description.
+2. Claude writes four to six question cards.
+3. Answer or skip them in the feed.
+4. Once a round is answered, Claude reads everything and writes the next
+   round, or decides it has enough.
+5. A "write it up" card appears; Claude turns the answers into a document
+   you can share. Learning projects also get flashcards and explainers.

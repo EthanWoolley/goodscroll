@@ -1,4 +1,3 @@
-import os
 from logging.config import fileConfig
 
 from dotenv import load_dotenv
@@ -8,15 +7,20 @@ from alembic import context
 
 load_dotenv()
 
+from backend.config import DEFAULT_DATABASE_URL, normalise_database_url  # noqa: E402
+
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
-db_url = os.getenv("DATABASE_URL", "")
-if db_url.startswith("postgresql+asyncpg://"):
-    db_url = db_url.replace("postgresql+asyncpg://", "postgresql+psycopg2://", 1)
-config.set_main_option("sqlalchemy.url", db_url)
+# A URL set on the Alembic config (tests do this) wins over the environment.
+import os  # noqa: E402
+
+db_url = config.attributes.get("database_url") or os.getenv("DATABASE_URL") or DEFAULT_DATABASE_URL
+config.set_main_option(
+    "sqlalchemy.url", normalise_database_url(db_url, driver="psycopg2").replace("%", "%%")
+)
 
 from backend.db.models import Base  # noqa: E402
 
@@ -44,9 +48,7 @@ def run_migrations_online() -> None:
     )
 
     with connectable.connect() as connection:
-        context.configure(
-            connection=connection, target_metadata=target_metadata
-        )
+        context.configure(connection=connection, target_metadata=target_metadata)
 
         with context.begin_transaction():
             context.run_migrations()
